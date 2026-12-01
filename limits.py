@@ -14,9 +14,11 @@ import time
 import urllib.error
 import urllib.request
 
-POLL_SECONDS = 60
-STALE_SECONDS = 180
-COLORS = {"claude": "#F2A35B", "codex": "#45CF95"}
+POLL_SECONDS = 120
+# Weekly values move slowly; a single throttled or failed poll (Anthropic often
+# answers 429 with a 5+ minute Retry-After) must not gray out a fresh reading.
+STALE_SECONDS = 900
+COLORS = {"claude": "#F2A35B", "codex": "#45CF95", "gemini": "#4C8DF6"}
 WARNING_COLOR = "#CE650C"
 CRITICAL_COLOR = "#F04452"
 UNKNOWN_COLOR = "#89929F"
@@ -40,6 +42,9 @@ class Snapshot:
     session: Window | None = None
     extra_usage: bool = False
     fetched_at: float = 0
+    # Prepaid API credit left, in major units (e.g. euros); None = unknown.
+    balance: float | None = None
+    currency: str | None = None
 
     def to_dict(self):
         return asdict(self)
@@ -52,10 +57,11 @@ class ProviderState:
     next_poll: float = 0
     busy: bool = False
     failures: int = 0
+    live: bool = False
 
     def stale(self, now=None):
         now = time.time() if now is None else now
-        if self.snapshot is None or self.error:
+        if self.snapshot is None or not self.live:
             return True
         return (now - self.snapshot.fetched_at > STALE_SECONDS or
                 (self.snapshot.weekly.resets_at is not None and
@@ -63,6 +69,7 @@ class ProviderState:
 
     def success(self, snapshot, now=None):
         self.snapshot = snapshot
+        self.live = True
         self.error = None
         self.failures = 0
         self.next_poll = (time.monotonic() if now is None else now) + POLL_SECONDS
@@ -201,7 +208,7 @@ def fetch_codex():
 class NoRedirect(urllib.request.HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         # A bearer token must only go to the intended provider.
-        raise UsageError("Unerwartete Weiterleitung bei Anthropic.", 300)
+        raise UsageError("Unerwartete Weiterleitung.", 300)
 
 
 def fetch_claude():
@@ -246,7 +253,93 @@ def fetch_claude():
         raise UsageError("Keine Verbindung zu Anthropic.") from None
     if not isinstance(data, dict):
         raise UsageError("Unerwartete Antwort von Anthropic.")
-    return parse_claude(data)
+    snapshot = parse_claude(data)
+    snapshot.balance, snapshot.currency = claude_balance(token)
+    return snapshot
+
+
+def parse_balance(data):
+    money = (data.get("balance") or {}).get("money") or {}
+    amount, exponent = money.get("amount_minor"), money.get("exponent", 2)
+    if isinstance(amount, bool) or not isinstance(amount, int) or not isinstance(exponent, int):
+        return None, None
+    return amount / 10 ** exponent, money.get("currency")
+
+
+def claude_balance(token):
+    # Optional extra: a failure here never hides the weekly battery.
+    try:
+        account = json.loads((Path.home() / ".claude.json").read_text()).get("oauthAccount") or {}
+        org = account["organizationUuid"]
+        request = urllib.request.Request(
+            f"https://api.anthropic.com/api/oauth/organizations/{org}/prepaid/credits", headers={
+                "Authorization": "Bearer " + token, "anthropic-beta": "oauth-2025-04-20",
+                "Accept": "application/json", "User-Agent": "ai-limits/1.0.0"})
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=20) as response:
+            return parse_balance(json.loads(response.read(200_000)))
+    except Exception:
+        return None, None
+
+
+def money_label(amount, currency):
+    symbol = {"EUR": "€", "USD": "$"}.get(currency or "", currency or "")
+    return f"{amount:.2f}".replace(".", ",") + " " + symbol if currency == "EUR" else f"{symbol}{amount:.2f}"
+
+
+def parse_gemini(result):
+    models = result.get("models")
+    if not isinstance(models, dict):
+        raise UsageError("Google liefert keine Modellkontingente.")
+    model = models.get(result.get("defaultAgentModelId")) or {}
+    quota = model.get("quotaInfo")
+    if not isinstance(quota, dict):
+        raise UsageError("Google liefert kein Kontingent für das Standardmodell.")
+    # A fully used quota omits remainingFraction.
+    fraction = quota.get("remainingFraction", 0)
+    used = 100 - 100 * fraction if isinstance(fraction, (int, float)) and not isinstance(fraction, bool) else None
+    window = Window(remaining_percent(used), reset_timestamp(quota.get("resetTime")))
+    return Snapshot(window, None, False, time.time())
+
+
+def fetch_gemini():
+    # The Antigravity CLI (agy) keeps its own OAuth token in the keyring and
+    # renews it while running; this only reads it, never refreshes it.
+    try:
+        import secretstorage
+        connection = secretstorage.dbus_init()
+        item = next(secretstorage.search_items(connection, {"service": "gemini", "username": "antigravity"}), None)
+        token = json.loads(item.get_secret())["token"] if item else None
+    except Exception:
+        raise UsageError("Schlüsselbund nicht lesbar.", 300) from None
+    if not token or not token.get("access_token"):
+        raise UsageError("Bitte zuerst in agy anmelden.", 300)
+    try:
+        if datetime.fromisoformat(token["expiry"]).timestamp() < time.time():
+            raise UsageError("agy-Anmeldung abgelaufen – agy kurz öffnen.", 300)
+    except (KeyError, ValueError, TypeError):
+        pass
+    try:
+        project = (Path.home() / ".gemini/antigravity-cli/cache/default_project_id.txt").read_text().strip()
+    except OSError:
+        project = ""
+    request = urllib.request.Request(
+        "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels",
+        data=json.dumps({"project": project} if project else {}).encode(), headers={
+            "Authorization": "Bearer " + token["access_token"],
+            # The endpoint answers 403 to unknown user agents.
+            "Content-Type": "application/json", "User-Agent": "antigravity"})
+    try:
+        with urllib.request.build_opener(NoRedirect).open(request, timeout=20) as response:
+            data = json.loads(response.read(2_000_000))
+    except urllib.error.HTTPError as error:
+        if error.code in (401, 403):
+            raise UsageError("agy-Anmeldung erneuern – agy öffnen.", 300) from None
+        raise UsageError(f"Google ist nicht erreichbar (HTTP {error.code}).") from None
+    except (OSError, ValueError, urllib.error.URLError):
+        raise UsageError("Keine Verbindung zu Google.") from None
+    if not isinstance(data, dict):
+        raise UsageError("Unerwartete Antwort von Google.")
+    return parse_gemini(data)
 
 
 def color_for(provider, remaining, stale=False):
@@ -273,24 +366,33 @@ def percent_label(value):
 def tray_svg(states, now=None):
     """Wide GNOME AppIndicator artwork, with true proportional battery fills."""
     elements = []
-    for index, (provider, letter) in enumerate((("claude", "A"), ("codex", "O"))):
+    x = 0
+    for index, (provider, letter) in enumerate((("claude", "A"), ("codex", "O"), ("gemini", "G"))):
         state = states[provider]
         value = state.snapshot.weekly.remaining if state.snapshot else None
         stale = state.stale(now)
         color = color_for(provider, value, stale)
-        width = 65 * (value / 100) if value is not None else 0
+        snapshot = state.snapshot
+        money = ""
+        if provider == "claude" and snapshot and snapshot.balance is not None:
+            money = money_label(snapshot.balance, snapshot.currency)
+        # The money label sits inside the battery, so it grows by that text.
+        inner = 65 + (6 * len(money) + 6 if money else 0)
+        width = inner * (value / 100) if value is not None else 0
         label = percent_label(value)
         if value is not None and stale:
             label = "~" + label
         # XML escaping matters for the <1% label.
         label = label.replace("<", "&lt;")
-        x = index * 79
+        text = 'font-family="DejaVu Sans,sans-serif" font-weight="bold" fill="#FFFFFF" stroke="#151A22" stroke-width="0.35" paint-order="stroke"'
+        money_text = f'<text x="22" y="14" font-size="12" {text}>{money}</text>' if money else ""
         elements.append(f'''<g transform="translate({x},0)">
-<defs><clipPath id="clip{index}"><rect x="2" y="2" width="65" height="16" rx="3"/></clipPath></defs>
-<rect x="1" y="1" width="67" height="18" rx="4" fill="#252A33" stroke="{color}" stroke-width="1.4"/>
-<rect x="68" y="6" width="3" height="8" rx="1" fill="{color}"/>
+<defs><clipPath id="clip{index}"><rect x="2" y="2" width="{inner}" height="16" rx="3"/></clipPath></defs>
+<rect x="1" y="1" width="{inner + 2}" height="18" rx="4" fill="#252A33" stroke="{color}" stroke-width="1.4"/>
+<rect x="{inner + 3}" y="6" width="3" height="8" rx="1" fill="{color}"/>
 <rect x="2" y="2" width="{width:.3f}" height="16" fill="{color}" fill-opacity="0.75" clip-path="url(#clip{index})"/>
-<text x="8" y="14" font-family="DejaVu Sans,sans-serif" font-weight="bold" font-size="12" fill="#FFFFFF" stroke="#151A22" stroke-width="0.35" paint-order="stroke">{letter}</text>
-<text x="62" y="14" text-anchor="end" font-family="DejaVu Sans,sans-serif" font-weight="bold" font-size="11" fill="#FFFFFF" stroke="#151A22" stroke-width="0.35" paint-order="stroke">{label}</text>
+<text x="8" y="14" font-size="12" {text}>{letter}</text>{money_text}
+<text x="{inner - 3}" y="14" text-anchor="end" font-size="11" {text}>{label}</text>
 </g>''')
-    return '<svg xmlns="http://www.w3.org/2000/svg" width="150" height="20" viewBox="0 0 150 20">' + ''.join(elements) + '</svg>'
+        x += inner + 14
+    return f'<svg xmlns="http://www.w3.org/2000/svg" width="{x - 8}" height="20" viewBox="0 0 {x - 8} 20">' + ''.join(elements) + '</svg>'

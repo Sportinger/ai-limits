@@ -13,13 +13,13 @@ import signal
 import sys
 import time
 
-from limits import (ProviderState, Snapshot, UsageError, Window, fetch_claude,
-                    fetch_codex, percent_label, tray_svg)
+from limits import (STALE_SECONDS, ProviderState, Snapshot, UsageError, Window, fetch_claude,
+                    fetch_codex, fetch_gemini, money_label, percent_label, tray_svg)
 
 ROOT = Path(__file__).resolve().parent
 CACHE = Path(os.environ.get("XDG_CACHE_HOME", str(Path.home() / ".cache"))) / "ai-limits"
-FETCHERS = {"claude": fetch_claude, "codex": fetch_codex}
-NAMES = {"claude": "A · Anthropic / Claude Code", "codex": "O · OpenAI / Codex"}
+FETCHERS = {"claude": fetch_claude, "codex": fetch_codex, "gemini": fetch_gemini}
+NAMES = {"claude": "A · Anthropic / Claude Code", "codex": "O · OpenAI / Codex", "gemini": "G · Google / Gemini (agy, Standardmodell)"}
 
 
 def ensure_cache():
@@ -109,11 +109,13 @@ class TrayApp:
             for name, state in self.states.items():
                 raw = data.get(name, {}).get("snapshot")
                 if raw and time.time() - raw["fetched_at"] < 86400:
-                    # Cached values are always marked old until verified live.
                     state.snapshot = Snapshot(Window(**raw["weekly"]),
                         Window(**raw["session"]) if raw.get("session") else None,
-                        bool(raw.get("extra_usage")), raw["fetched_at"])
-                    state.error = "Gespeicherter Wert – Live-Abfrage läuft …"
+                        bool(raw.get("extra_usage")), raw["fetched_at"],
+                        raw.get("balance"), raw.get("currency"))
+                    # A reading from the last few minutes (e.g. a service
+                    # restart) counts as current; older ones stay gray.
+                    state.live = time.time() - raw["fetched_at"] < STALE_SECONDS
         except (OSError, ValueError, TypeError, KeyError):
             pass
 
@@ -142,12 +144,17 @@ class TrayApp:
         try:
             state.success(future.result())
         except UsageError as error:
+            # Own fixed messages only; never backend text or credentials.
+            print(f"{name}: {error}", file=sys.stderr, flush=True)
             state.failure(error)
         except Exception as error:
             # Log only the type, never exception strings/headers/credentials.
             print(f"{name}: {type(error).__name__}", file=sys.stderr, flush=True)
             state.failure(UsageError("Abfrage fehlgeschlagen; erneuter Versuch folgt."))
-        self.save_cache()
+        try:
+            self.save_cache()
+        except OSError:
+            print("cache: write failed", file=sys.stderr, flush=True)
         self.render()
         return False
 
@@ -163,8 +170,13 @@ class TrayApp:
         if artwork != self.last_artwork:
             self.icon_number += 1
             path = CACHE / f"batteries-{self.icon_number}.svg"
-            atomic_text(path, artwork)
-            self.indicator.set_icon_full(str(path), "Verbleibendes Wochenkontingent: A Anthropic, O OpenAI")
+            try:
+                atomic_text(path, artwork)
+            except OSError:
+                # E.g. a full disk; an exception here would end the poll timer.
+                print("icon: write failed", file=sys.stderr, flush=True)
+                return
+            self.indicator.set_icon_full(str(path), "Verbleibendes Wochenkontingent: A Anthropic, O OpenAI, G Google")
             self.last_artwork = artwork
             # New names avoid the panel's icon cache. Keep a few old generations
             # so asynchronous icon readers can finish before files disappear.
@@ -185,8 +197,11 @@ class TrayApp:
                     else:
                         items["session"].set_label("5 Stunden: " + percent_label(session.remaining) + " übrig · Reset " + reset_label(session.resets_at))
                 items["session"].set_visible(session is not None)
-                items["extra"].set_label("Zusatznutzung verfügbar; 0 % = Wochenkontingent leer")
-                items["extra"].set_visible(snapshot.extra_usage)
+                if snapshot.balance is not None:
+                    items["extra"].set_label("API-Guthaben: " + money_label(snapshot.balance, snapshot.currency))
+                else:
+                    items["extra"].set_label("Zusatznutzung verfügbar; 0 % = Wochenkontingent leer")
+                items["extra"].set_visible(snapshot.extra_usage or snapshot.balance is not None)
                 stamp = datetime.fromtimestamp(snapshot.fetched_at).strftime("%H:%M:%S")
                 message = f"Stand {stamp}" + (" · wird aktualisiert …" if state.busy else "")
                 if state.stale() and not state.error:

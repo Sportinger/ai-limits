@@ -18,11 +18,11 @@
 ## Small app, useful details
 
 - Two proportional batteries with readable provider letters and percentages.
-- Refreshes every minute while running; no terminal needs to stay open.
+- Refreshes every two minutes while running; no terminal needs to stay open.
 - Click to see weekly reset times, session limits when available, and connection status.
 - Starts automatically when you log in. Choose **Beenden** to quit for the current session.
 - Uses your existing CLI sign-ins. No model prompts, token-count estimates, or API billing key.
-- Failed requests keep the last value **gray and marked `~`**. Unknown is `–`, never a fictional full battery.
+- A brief failed or throttled request keeps the last reading. Once it is older than 15 minutes it turns **gray and marked `~`**. Unknown is `–`, never a fictional full battery.
 - Backs off on errors and respects the provider's `Retry-After` response.
 
 The interface is currently in German. Tested on **Ubuntu 26.04, GNOME 50.1, Wayland**. Other desktop environments have not been verified; wide tray images may render differently.

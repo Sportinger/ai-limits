@@ -6,7 +6,7 @@ import xml.etree.ElementTree as ET
 
 from limits import (COLORS, CRITICAL_COLOR, UNKNOWN_COLOR, WARNING_COLOR,
                     ProviderState, Snapshot, UsageError, Window, color_for,
-                    parse_claude, parse_codex, percent_label, remaining_percent, tray_svg)
+                    parse_claude, parse_codex, parse_gemini, percent_label, remaining_percent, tray_svg)
 
 
 class LimitsTests(unittest.TestCase):
@@ -17,6 +17,14 @@ class LimitsTests(unittest.TestCase):
             result = parse_codex({"rateLimits": {"primary": primary, "secondary": secondary}})
             self.assertEqual(result.weekly.remaining, 31)
             self.assertEqual(result.session.remaining, 90)
+
+    def test_gemini_uses_default_model_quota(self):
+        result = parse_gemini({"defaultAgentModelId": "m", "models": {
+            "m": {"quotaInfo": {"remainingFraction": 0.4, "resetTime": "2026-01-01T00:00:00Z"}},
+            "x": {"quotaInfo": {"remainingFraction": 1}}}})
+        self.assertAlmostEqual(result.weekly.remaining, 40)
+        empty = parse_gemini({"defaultAgentModelId": "m", "models": {"m": {"quotaInfo": {}}}})
+        self.assertEqual(empty.weekly.remaining, 0)
 
     def test_codex_missing_week_is_unknown_not_full(self):
         with self.assertRaises(UsageError):
@@ -62,20 +70,23 @@ class LimitsTests(unittest.TestCase):
 
     def test_offline_keeps_last_value_but_marks_it_stale(self):
         state = ProviderState()
-        snapshot = Snapshot(Window(30, 2000), fetched_at=1000)
+        snapshot = Snapshot(Window(30, 3000), fetched_at=1000)
         state.success(snapshot, now=100)
         self.assertFalse(state.stale(1100))
         state.failure(UsageError("Offline"), now=110)
         self.assertEqual(state.snapshot.weekly.remaining, 30)
-        self.assertTrue(state.stale(1100))
-        self.assertEqual(state.next_poll, 170)
+        # A brief failure keeps a recent live reading; only age grays it out.
+        self.assertFalse(state.stale(1100))
+        self.assertTrue(state.stale(1901))
+        self.assertEqual(state.next_poll, 230)
         state.success(snapshot, now=120)
         self.assertEqual(state.failures, 0)
         self.assertIsNone(state.error)
 
     def test_age_and_reset_expiry_never_assume_refilled(self):
-        state = ProviderState(snapshot=Snapshot(Window(0, 1200), fetched_at=1000))
-        self.assertTrue(state.stale(1181))
+        state = ProviderState(snapshot=Snapshot(Window(0, 1200), fetched_at=1000), live=True)
+        self.assertTrue(state.stale(1901))
+        self.assertTrue(ProviderState(snapshot=Snapshot(Window(0, 9000), fetched_at=1000)).stale(1001))
         state.snapshot.fetched_at = 1190
         self.assertTrue(state.stale(1200))
         self.assertEqual(state.snapshot.weekly.remaining, 0)
@@ -91,7 +102,8 @@ class LimitsTests(unittest.TestCase):
     def test_battery_svg_has_real_zero_full_and_valid_fraction_label(self):
         now = time.time()
         states = {"claude": ProviderState(snapshot=Snapshot(Window(0, None), fetched_at=now)),
-                  "codex": ProviderState(snapshot=Snapshot(Window(100, None), fetched_at=now))}
+                  "codex": ProviderState(snapshot=Snapshot(Window(100, None), fetched_at=now)),
+                  "gemini": ProviderState()}
         svg = tray_svg(states)
         ET.fromstring(svg)
         self.assertIn('width="0.000"', svg)
